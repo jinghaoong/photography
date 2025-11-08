@@ -1,5 +1,4 @@
 import gulp from 'gulp';
-import imageResize from 'gulp-image-resize';
 import dartSass from 'sass';
 import gulpSass from 'gulp-sass';
 import uglify from 'gulp-uglify';
@@ -7,8 +6,16 @@ import rename from 'gulp-rename';
 import filter from 'gulp-filter';
 import path from 'path';
 import del from 'del';
+import through2 from 'through2';
+import sharp from 'sharp';
+import fs from 'fs';
+import { join } from 'path';
 
 const sass = gulpSass(dartSass);
+
+// ----------------------
+// PATHS
+// ----------------------
 const cssSourceGlob = './assets/sass/**/*.scss';
 const cssOutputDir = './assets/css';
 const generatedCssFiles = [
@@ -17,67 +24,103 @@ const generatedCssFiles = [
     `${cssOutputDir}/noscript.min.css`
 ];
 
-gulp.task('delete', function () {
-    return del(['images/*.*']);
+const imagesSrc = 'images/*.*';          // original source images
+const imagesFullDir = 'images/fulls';    // full-size output
+const imagesThumbsDir = 'images/thumbs'; // thumbnails output
+
+// ----------------------
+// IMAGE TASKS (SAFE)
+// ----------------------
+
+// Clean only generated folders (fulls and thumbs)
+gulp.task('clean-images', function () {
+    return del([`${imagesFullDir}/*`, `${imagesThumbsDir}/*`]);
 });
 
+// Resize images using sharp
 gulp.task('resize-images', function () {
-    return gulp.src('images/*.*')
-        .pipe(imageResize({
-            width: 1024,
-            imageMagick: true
-        }))
-        .pipe(gulp.dest('images/fulls'))
-        .pipe(imageResize({
-            width: 512,
-            imageMagick: true
-        }))
-        .pipe(gulp.dest('images/thumbs'));
+    return gulp.src(imagesSrc)
+        .pipe(through2.obj(async (file, _, cb) => {
+            if (file.isBuffer()) {
+                const filename = path.basename(file.path);
+
+                // Ensure output directories exist
+                [imagesFullDir, imagesThumbsDir].forEach(dir => {
+                    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+                });
+
+                try {
+                    // Full size: 1024px width
+                    const fullBuffer = await sharp(file.contents)
+                        .resize({ width: 1024 })
+                        .withMetadata()
+                        .toBuffer();
+                    fs.writeFileSync(join(imagesFullDir, filename), fullBuffer);
+
+                    // Thumbnail: 512px width
+                    const thumbBuffer = await sharp(file.contents)
+                        .resize({ width: 512 })
+                        .withMetadata()
+                        .toBuffer();
+                    fs.writeFileSync(join(imagesThumbsDir, filename), thumbBuffer);
+
+                    cb(null, file);
+                } catch (err) {
+                    cb(err);
+                }
+            } else {
+                cb(null, file);
+            }
+        }));
 });
 
-// clear previously generated css
+// Combined image task
+gulp.task('images', gulp.series('clean-images', 'resize-images'));
+
+// ----------------------
+// SCSS/CSS TASKS
+// ----------------------
+
+// Clear previously generated css
 gulp.task('clean-css', function () {
     return del(generatedCssFiles);
 });
 
-// compile scss to css
+// Compile SCSS to compressed CSS
 gulp.task('sass', gulp.series('clean-css', function compileSass() {
-    return gulp.src(cssSourceGlob)  // Target all .scss files
+    return gulp.src(cssSourceGlob)
         .pipe(sass({ outputStyle: 'compressed' }).on('error', sass.logError))
-        .pipe(rename(function (path) {
-            path.basename += '.min';  // Append .min to the output filename
+        .pipe(rename(path => {
+            path.basename += '.min';
         }))
-        .pipe(gulp.dest(cssOutputDir));  // Output to the CSS directory
+        .pipe(gulp.dest(cssOutputDir));
 }));
 
-// watch changes in scss files and run sass task
+// Watch SCSS
 gulp.task('sass:watch', function () {
-    gulp.watch('./assets/sass/**/*.scss', gulp.series('sass'));
+    gulp.watch(cssSourceGlob, gulp.series('sass'));
 });
 
-// minify js
+// ----------------------
+// JS TASKS
+// ----------------------
+
+// Minify JS
 gulp.task('minify-js', function () {
     return gulp.src('./assets/js/**/*.js')
-        .pipe(filter(function (file) {
-            const filePath = file.path;
-            const basename = path.basename(filePath, '.js');
-            
-            // Skip files that are already minified
-            return !basename.endsWith('.min');
-        }))
+        .pipe(filter(file => !path.basename(file.path, '.js').endsWith('.min')))
         .pipe(uglify())
-        .pipe(rename(function (path) {
+        .pipe(rename(path => {
             path.basename += '.min';
             path.extname = '.js';
         }))
         .pipe(gulp.dest('./assets/js'));
 });
 
-// build task
+// ----------------------
+// BUILD & DEFAULT TASKS
+// ----------------------
+
 gulp.task('build', gulp.series('sass', 'minify-js'));
-
-// resize images
-gulp.task('resize', gulp.series('delete', 'resize-images'));
-
-// default task
+gulp.task('resize', gulp.series('images'));
 gulp.task('default', gulp.series('build', 'resize'));
